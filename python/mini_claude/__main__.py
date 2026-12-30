@@ -7,10 +7,21 @@ import asyncio
 import os
 import signal
 import sys
+from pathlib import Path
+
+from dotenv import load_dotenv
 
 from .agent import Agent
-from .ui import print_welcome, print_user_prompt, print_error, print_info, print_plan_for_approval, print_plan_approval_options
-from .session import load_session, get_latest_session_id
+from .ui import (
+    print_welcome,
+    print_user_prompt,
+    print_error,
+    print_info,
+    print_plan_for_approval,
+    print_plan_approval_options,
+    print_session_list,
+)
+from .session import load_session, get_latest_session_id, list_sessions
 from .memory import list_memories
 from .skills import discover_skills, resolve_skill_prompt, get_skill_by_name, execute_skill
 
@@ -49,6 +60,66 @@ def _resolve_permission_mode(args: argparse.Namespace) -> str:
     if args.auto:
         return "auto"
     return "default"
+
+
+def _resolve_session_id(query: str) -> tuple[str | None, str | None]:
+    """Resolve an exact id or unique prefix. Returns (id, error)."""
+    sessions = list_sessions()
+    if not sessions:
+        return None, "No saved sessions."
+    for session in sessions:
+        if session.get("id") == query:
+            return query, None
+    matches = [str(s.get("id")) for s in sessions if str(s.get("id", "")).startswith(query)]
+    if len(matches) == 1:
+        return matches[0], None
+    if len(matches) > 1:
+        return None, f"'{query}' matches multiple sessions: {', '.join(matches)}."
+    return None, f"No session matches '{query}'."
+
+
+def _restore_session(agent: Agent, session_id: str) -> None:
+    session = load_session(session_id)
+    if session:
+        agent.restore_session(session)
+    else:
+        print_info(f"Could not load session {session_id}.")
+
+
+def _resume_from_repl(agent: Agent, query: str) -> None:
+    sessions = list_sessions()
+    if not sessions:
+        print_info("No saved sessions.")
+        return
+
+    if not query:
+        displayed = print_session_list(sessions)
+        try:
+            choice = input("  Session # or id (empty to cancel): ").strip()
+        except EOFError:
+            return
+        if not choice:
+            return
+        if choice.isdigit() and 1 <= int(choice) <= displayed:
+            query = sessions[int(choice) - 1]["id"]
+        else:
+            query = choice
+
+    session_id, error = _resolve_session_id(query)
+    if error:
+        print_info(error)
+        return
+
+    current = agent._get_message_count()
+    if current:
+        try:
+            answer = input(f"  Replace current conversation ({current} messages)? (y/n): ")
+        except EOFError:
+            return
+        if not answer.lower().startswith("y"):
+            return
+
+    _restore_session(agent, session_id)
 
 
 async def run_repl(agent: Agent) -> None:
@@ -150,6 +221,9 @@ async def run_repl(agent: Agent) -> None:
             except Exception as e:
                 print_error(str(e))
             continue
+        if inp == "/resume" or inp.startswith("/resume "):
+            _resume_from_repl(agent, inp[len("/resume"):].strip())
+            continue
         if inp == "/goal" or inp.startswith("/goal "):
             condition = inp[len("/goal"):].strip()
             if not condition:
@@ -241,7 +315,7 @@ Options:
   --thinking          Enable extended thinking (Anthropic only)
   --model, -m         Model to use (default: claude-opus-4-6, or MINI_CLAUDE_MODEL env)
   --api-base URL      Use OpenAI-compatible API endpoint (key via env var)
-  --resume            Resume the last session
+  --resume            Resume the most recent session (preview is shown)
   --max-cost USD      Stop when estimated cost exceeds this amount
   --max-turns N       Stop after N agentic turns
   --help, -h          Show this help
@@ -251,6 +325,8 @@ REPL commands:
   /plan               Toggle plan mode (read-only <-> normal)
   /cost               Show token usage and cost
   /compact            Manually compact conversation
+  /resume             List saved sessions and resume one
+  /resume <id>        Resume a session directly (unique id prefix works)
   /goal <condition>   Pursue a goal across turns until an evaluator judges it met
   /goal               Show the active goal's status
   /loop [interval] <prompt>  Re-run a prompt on an interval (5m/2h) or self-paced
@@ -269,6 +345,10 @@ Examples:
   mini-claude  # starts interactive REPL
 """)
         sys.exit(0)
+
+    python_project = Path(__file__).resolve().parents[1]
+    if (python_project / "pyproject.toml").is_file():
+        load_dotenv(python_project.parent / ".env", encoding="utf-8-sig", interpolate=False)
 
     permission_mode = _resolve_permission_mode(args)
     model = args.model or os.environ.get("MINI_CLAUDE_MODEL", "claude-opus-4-6")
@@ -299,6 +379,7 @@ Examples:
     if not resolved_api_key:
         print_error(
             "API key is required.\n"
+            "  Configure the repository .env or set environment variables.\n"
             "  Set ANTHROPIC_API_KEY (+ optional ANTHROPIC_BASE_URL) for Anthropic format,\n"
             "  or OPENAI_API_KEY + OPENAI_BASE_URL for OpenAI-compatible format."
         )
@@ -319,14 +400,7 @@ Examples:
     if args.resume:
         session_id = get_latest_session_id()
         if session_id:
-            session = load_session(session_id)
-            if session:
-                agent.restore_session({
-                    "anthropicMessages": session.get("anthropicMessages"),
-                    "openaiMessages": session.get("openaiMessages"),
-                })
-            else:
-                print_info("No session found to resume.")
+            _restore_session(agent, session_id)
         else:
             print_info("No previous sessions found.")
 

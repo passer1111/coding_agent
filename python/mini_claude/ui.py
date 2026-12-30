@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import os
 import sys
 import threading
 import time
 
 from rich.console import Console
+
+from .session import format_session_time
 
 console = Console(highlight=False)
 
@@ -16,7 +19,30 @@ console = Console(highlight=False)
 def print_welcome() -> None:
     console.print("\n  [bold cyan]Mini Claude Code[/bold cyan][dim] — A minimal coding agent[/dim]\n")
     console.print("[dim]  Type your request, or 'exit' to quit.[/dim]")
-    console.print("[dim]  Commands: /clear /plan /cost /compact /memory /skills /mcp[/dim]\n")
+    console.print("[dim]  Commands: /clear /plan /cost /compact /resume /memory /skills /mcp[/dim]\n")
+
+
+def print_session_list(sessions: list[dict], limit: int = 10) -> int:
+    """Show recent sessions with id, time, size, cwd and first-prompt preview.
+    Returns how many rows were displayed."""
+    console.print("\n  [bold]Recent sessions:[/bold]")
+    current_cwd = os.getcwd()
+    for index, session in enumerate(sessions[:limit], start=1):
+        sid = session.get("id", "?")
+        when = format_session_time(session.get("startTime"))
+        count = session.get("messageCount", 0)
+        preview = session.get("preview") or "(no preview)"
+        console.print(
+            f"    [cyan]{index:>2})[/cyan] [white]{sid}[/white] "
+            f"[dim]{when} · {count} msgs[/dim]"
+        )
+        cwd = session.get("cwd")
+        if cwd and os.path.normcase(cwd) != os.path.normcase(current_cwd):
+            console.print(f"        [dim]cwd: {cwd}[/dim]")
+        console.print(f'        [dim]"{preview}"[/dim]')
+    if len(sessions) > limit:
+        console.print(f"    [dim]... ({len(sessions) - limit} more; use /resume <id>)[/dim]")
+    return min(len(sessions), limit)
 
 
 def print_user_prompt() -> None:

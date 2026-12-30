@@ -6,13 +6,18 @@
 
 ## 快速开始
 
+把仓库根目录的 `.env.example` 复制为 `.env`，并填入服务商提供的配置。已有 `.env` 时可以直接编辑。
+
+- OpenAI 兼容接口使用 `OPENAI_API_KEY` 和 `OPENAI_BASE_URL`。
+- Anthropic 接口使用 `ANTHROPIC_API_KEY`。使用中转服务时，另填 `ANTHROPIC_BASE_URL`。
+- `MINI_CLAUDE_MODEL` 填写服务商提供的模型 ID。
+
+从源码运行或以可编辑模式安装时，Python CLI 会自动读取仓库根目录的 `.env`。已设置的同名环境变量优先于 `.env`，`--model` 参数优先于 `MINI_CLAUDE_MODEL`。
+
 ```bash
 # 安装（需要 Python 3.11+）
 cd python
 pip install -e .
-
-# 设置 API Key
-export ANTHROPIC_API_KEY=sk-ant-...
 
 # 运行
 mini-claude-py "hello"               # 一次性模式
@@ -20,9 +25,6 @@ mini-claude-py                       # 交互式 REPL
 mini-claude-py --yolo "list files"   # 跳过确认
 mini-claude-py --plan "refactor this" # 计划模式
 python -m mini_claude "hello"        # 也可以用 python -m 方式运行
-
-# 使用 OpenAI 兼容后端
-OPENAI_API_KEY=sk-xxx mini-claude-py --api-base https://api.openai.com/v1 --model gpt-4o "hello"
 ```
 
 ## 文件结构

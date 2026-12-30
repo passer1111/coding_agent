@@ -119,6 +119,8 @@ python -m mini_claude   # 或用 python -m 方式运行
 
 ### 配置 API
 
+Python 版可以把下面的配置写进仓库根目录的 `.env`，启动时会自动读取。首次配置可从 [`.env.example`](.env.example) 复制。
+
 支持两种后端，通过环境变量自动识别：（支持自定义base url）
 
 **方式一：Anthropic 格式（推荐）**

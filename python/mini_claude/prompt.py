@@ -123,7 +123,7 @@ def _resolve_includes(
             return f"<!-- not found: {raw} -->"
         try:
             visited.add(key)
-            included = resolved.read_text()
+            included = resolved.read_text(encoding="utf-8")
             return _resolve_includes(included, resolved.parent, visited, depth + 1)
         except Exception:
             return f"<!-- error reading: {raw} -->"
@@ -143,7 +143,7 @@ def _load_rules_dir(directory: Path) -> str:
         parts: list[str] = []
         for f in files:
             try:
-                content = f.read_text()
+                content = f.read_text(encoding="utf-8")
                 content = _resolve_includes(content, rules_dir)
                 parts.append(f"<!-- rule: {f.name} -->\n{content}")
             except Exception:
@@ -161,7 +161,7 @@ def load_claude_md() -> str:
         f = d / "CLAUDE.md"
         if f.is_file():
             try:
-                content = f.read_text()
+                content = f.read_text(encoding="utf-8")
                 content = _resolve_includes(content, d)
                 parts.insert(0, content)
             except Exception:
@@ -208,7 +208,7 @@ def find_nested_claude_md(
                 if candidate == abs_file:
                     loaded_paths.add(key)
                 else:
-                    content = candidate.read_text()
+                    content = candidate.read_text(encoding="utf-8")
                     loaded_paths.add(key)
                     content = _resolve_includes(content, d, {key})
                     blocks.insert(

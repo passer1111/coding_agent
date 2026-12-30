@@ -67,7 +67,7 @@ from .ui import (
     start_spinner,
     stop_spinner,
 )
-from .session import save_session
+from .session import save_session, extract_preview, format_session_time
 from .prompt import build_system_prompt, build_static_system_prompt, build_dynamic_system_context, build_user_context_reminder, load_claude_md, find_nested_claude_md
 from .subagent import get_sub_agent_config
 from .mcp_client import McpManager
@@ -251,8 +251,8 @@ class Agent:
         # Output buffer (sub-agents capture output)
         self._output_buffer: list[str] | None = None
 
-        # Read-before-edit: track file read timestamps (absolutePath → mtime)
-        self._read_file_state: dict[str, float] = {}
+        # Read-before-edit: track content digests for files known to this agent.
+        self._read_file_state: dict[str, str] = {}
 
         # Lazy nested CLAUDE.md tracking: absolute paths already injected via <system-reminder>
         self._loaded_nested_claude_md: set[str] = set()
@@ -506,6 +506,7 @@ class Agent:
     # ─── REPL commands ────────────────────────────────────────
 
     def clear_history(self) -> None:
+        self._read_file_state.clear()
         self._anthropic_messages = []
         self._openai_messages = []
         if self.use_openai:
@@ -945,18 +946,40 @@ class Agent:
     # ─── Session ──────────────────────────────────────────────
 
     def restore_session(self, data: dict) -> None:
+        self._read_file_state.clear()
+        if not data.get("anthropicMessages") and not data.get("openaiMessages"):
+            return
+        metadata = data.get("metadata") or {}
+        # Keep the original id so later saves update this session instead of
+        # forking a new one.
+        if metadata.get("id"):
+            self.session_id = metadata["id"]
+        if metadata.get("startTime"):
+            self.session_start_time = metadata["startTime"]
         if data.get("anthropicMessages"):
             self._anthropic_messages = data["anthropicMessages"]
         if data.get("openaiMessages"):
             self._openai_messages = data["openaiMessages"]
-        print_info(f"Session restored ({self._get_message_count()} messages).")
+
+        count = self._get_message_count()
+        if count == 0:
+            print_info("That session has no history for the current backend; nothing to restore.")
+            return
+        preview = metadata.get("preview") or extract_preview(data)
+        started = format_session_time(metadata.get("startTime"))
+        print_info(f"Resumed session {self.session_id} ({count} messages, started {started}).")
+        if preview:
+            print(f'    "{preview}"')
+        saved_cwd = metadata.get("cwd")
+        if saved_cwd and Path(saved_cwd) != Path.cwd():
+            print_info(f"Note: this session was started in {saved_cwd}, not the current directory.")
 
     def _get_message_count(self) -> int:
         return len(self._openai_messages) if self.use_openai else len(self._anthropic_messages)
 
     def _auto_save(self) -> None:
         try:
-            save_session(self.session_id, {
+            data = {
                 "metadata": {
                     "id": self.session_id,
                     "model": self.model,
@@ -966,7 +989,9 @@ class Agent:
                 },
                 "anthropicMessages": self._anthropic_messages if not self.use_openai else None,
                 "openaiMessages": self._openai_messages if self.use_openai else None,
-            })
+            }
+            data["metadata"]["preview"] = extract_preview(data)
+            save_session(self.session_id, data)
         except Exception:
             pass
 
@@ -1393,6 +1418,7 @@ IMPORTANT: When your plan is complete, you MUST call exit_plan_mode. Do NOT ask 
 
     def _clear_history_keep_system(self) -> None:
         """Clear history but keep system prompt (used for clear-context plan approval)."""
+        self._read_file_state.clear()
         self._anthropic_messages = []
         self._openai_messages = []
         if self.use_openai:

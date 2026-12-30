@@ -5,14 +5,17 @@ grep_search, run_shell, skill, enter/exit_plan_mode, agent."""
 from __future__ import annotations
 
 import fnmatch
+import hashlib
 import json
+import locale
 import os
 import re
 import subprocess
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 
-from .memory import get_memory_dir
+from .memory import get_memory_dir, read_memory_text
 from .frontmatter import parse_frontmatter
 
 # ─── Permission modes ──────────────────────────────────────
@@ -36,7 +39,7 @@ ToolDef = dict  # Anthropic tool schema dict
 tool_definitions: list[ToolDef] = [
     {
         "name": "read_file",
-        "description": "Read the contents of a file. Returns the file content with line numbers.",
+        "description": "Read a file with line numbers. Read an existing file before editing or overwriting it, and read it again if it changes.",
         "input_schema": {
             "type": "object",
             "properties": {
@@ -47,7 +50,7 @@ tool_definitions: list[ToolDef] = [
     },
     {
         "name": "write_file",
-        "description": "Write content to a file. Creates the file if it doesn't exist, overwrites if it does.",
+        "description": "Write content to a file and return its path. Creates new files or overwrites existing files; read existing files first.",
         "input_schema": {
             "type": "object",
             "properties": {
@@ -59,7 +62,7 @@ tool_definitions: list[ToolDef] = [
     },
     {
         "name": "edit_file",
-        "description": "Edit a file by replacing an exact string match with new content. The old_string must match exactly (including whitespace and indentation).",
+        "description": "Edit a file by replacing a unique old_string with new content. Read the file first; include exact whitespace and indentation.",
         "input_schema": {
             "type": "object",
             "properties": {
@@ -199,12 +202,23 @@ def get_deferred_tool_names(all_tools: list[ToolDef] | None = None) -> list[str]
 # ─── Tool execution ─────────────────────────────────────────
 
 
-def _read_file(inp: dict) -> str:
+def _decode_text(data: bytes, *, errors: str = "strict") -> tuple[str, str]:
+    encoding = "utf-8-sig" if data.startswith(b"\xef\xbb\xbf") else "utf-8"
     try:
-        # errors="replace": undecodable bytes become U+FFFD instead of
-        # raising — same behavior as Node's readFileSync("utf-8") in the TS
-        # version, so both implementations return content for mixed files.
-        content = Path(inp["file_path"]).read_text(encoding="utf-8", errors="replace")
+        text = data.decode(encoding)
+    except UnicodeDecodeError:
+        encoding = locale.getencoding()
+        text = data.decode(encoding, errors=errors)
+    return text.replace("\r\n", "\n").replace("\r", "\n"), encoding
+
+
+def _read_text_with_encoding(path: Path) -> tuple[str, str]:
+    return _decode_text(path.read_bytes())
+
+
+def _read_file(inp: dict, data: bytes | None = None) -> str:
+    try:
+        content, _ = _decode_text(data if data is not None else Path(inp["file_path"]).read_bytes())
         lines = content.split("\n")
         numbered = "\n".join(f"{i+1:4d} | {line}" for i, line in enumerate(lines))
         return numbered
@@ -212,18 +226,20 @@ def _read_file(inp: dict) -> str:
         return f"Error reading file: {e}"
 
 
-def _write_file(inp: dict) -> str:
+def _write_file(inp: dict, data: bytes | None = None, read_file_state: dict[str, str] | None = None) -> str:
     try:
         path = Path(inp["file_path"])
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(inp["content"])
+        encoding = _decode_text(data)[1] if data is not None else (_read_text_with_encoding(path)[1] if path.exists() else "utf-8")
+        written_bytes = inp["content"].replace("\n", os.linesep).encode(encoding)
+        path.write_text(inp["content"], encoding=encoding)
+        if read_file_state is not None:
+            read_file_state[os.path.normcase(str(path.resolve()))] = hashlib.sha256(written_bytes).hexdigest()
         _auto_update_memory_index(str(path))
-        lines = inp["content"].split("\n")
-        line_count = len(lines)
-        preview = "\n".join(f"{i+1:4d} | {l}" for i, l in enumerate(lines[:30]))
-        trunc = f"\n  ... ({line_count} lines total)" if line_count > 30 else ""
-        return f"Successfully wrote to {inp['file_path']} ({line_count} lines)\n\n{preview}{trunc}"
+        return f"Successfully wrote to {inp['file_path']}"
     except Exception as e:
+        if read_file_state is not None:
+            read_file_state.pop(os.path.normcase(str(Path(inp["file_path"]).resolve())), None)
         return f"Error writing file: {e}"
 
 
@@ -237,7 +253,7 @@ def _auto_update_memory_index(file_path: str) -> None:
                 if f.name == "MEMORY.md":
                     continue
                 try:
-                    raw = f.read_text()
+                    raw = read_memory_text(f)
                     name_match = re.search(r"^name:\s*(.+)$", raw, re.MULTILINE)
                     type_match = re.search(r"^type:\s*(.+)$", raw, re.MULTILINE)
                     desc_match = re.search(r"^description:\s*(.+)$", raw, re.MULTILINE)
@@ -245,10 +261,11 @@ def _auto_update_memory_index(file_path: str) -> None:
                         n = name_match.group(1).strip()
                         t = type_match.group(1).strip()
                         d = desc_match.group(1).strip() if desc_match else ""
-                        lines.append(f"- **[{n}]({f.name})** ({t}) — {d}")
+                        date = datetime.fromtimestamp(f.stat().st_mtime, tz=timezone.utc).strftime("%Y-%m-%d")
+                        lines.append(f"- **[{n}]({f.name})** ({t}, {date}) — {d}")
                 except Exception:
                     pass
-            (mem_path / "MEMORY.md").write_text("\n".join(lines))
+            (mem_path / "MEMORY.md").write_text("\n".join(lines), encoding="utf-8")
     except Exception:
         pass
 
@@ -287,10 +304,10 @@ def _generate_diff(old_content: str, old_string: str, new_string: str) -> str:
     return "\n".join(parts)
 
 
-def _edit_file(inp: dict) -> str:
+def _edit_file(inp: dict, data: bytes | None = None, read_file_state: dict[str, str] | None = None) -> str:
     try:
         path = Path(inp["file_path"])
-        content = path.read_text()
+        content, encoding = _decode_text(data if data is not None else path.read_bytes())
 
         actual = _find_actual_string(content, inp["old_string"])
         if not actual:
@@ -301,12 +318,17 @@ def _edit_file(inp: dict) -> str:
             return f"Error: old_string found {count} times in {inp['file_path']}. Must be unique."
 
         new_content = content.replace(actual, inp["new_string"], 1)
-        path.write_text(new_content)
+        written_bytes = new_content.replace("\n", os.linesep).encode(encoding)
+        path.write_text(new_content, encoding=encoding)
+        if read_file_state is not None:
+            read_file_state[os.path.normcase(str(path.resolve()))] = hashlib.sha256(written_bytes).hexdigest()
 
         diff = _generate_diff(content, actual, inp["new_string"])
         quote_note = " (matched via quote normalization)" if actual != inp["old_string"] else ""
         return f"Successfully edited {inp['file_path']}{quote_note}\n\n{diff}"
     except Exception as e:
+        if read_file_state is not None:
+            read_file_state.pop(os.path.normcase(str(Path(inp["file_path"]).resolve())), None)
         return f"Error editing file: {e}"
 
 
@@ -354,12 +376,13 @@ def _grep_search(inp: dict) -> str:
                 args.append(f"--include={include}")
             args.extend(["--", pattern, path])
             result = subprocess.run(
-                args, capture_output=True, text=True, timeout=10
+                args, capture_output=True, timeout=10
             )
             if result.returncode == 1:
                 return "No matches found."
             if result.returncode == 0:
-                lines = [l for l in result.stdout.split("\n") if l]
+                output, _ = _decode_text(result.stdout, errors="replace")
+                lines = [l for l in output.split("\n") if l]
                 output = "\n".join(lines[:100])
                 if len(lines) > 100:
                     output += f"\n... and {len(lines) - 100} more matches"
@@ -384,8 +407,22 @@ def _grep_python(pattern: str, directory: str, include: str | None) -> str:
     matches: list[str] = []
     extra = 0
 
-    def walk(d: str) -> None:
+    def search_file(full: str) -> None:
         nonlocal extra
+        if include_pattern and not fnmatch.fnmatch(os.path.basename(full), include_pattern):
+            return
+        try:
+            text, _ = _read_text_with_encoding(Path(full))
+            for i, line in enumerate(text.split("\n")):
+                if regex.search(line):
+                    if len(matches) < 100:
+                        matches.append(f"{full}:{i+1}:{line}")
+                    else:
+                        extra += 1
+        except Exception:
+            pass
+
+    def walk(d: str) -> None:
         try:
             entries = os.listdir(d)
         except Exception:
@@ -397,22 +434,12 @@ def _grep_python(pattern: str, directory: str, include: str | None) -> str:
             if os.path.isdir(full):
                 walk(full)
                 continue
-            if include_pattern and not fnmatch.fnmatch(name, include_pattern):
-                continue
-            try:
-                text = Path(full).read_text(errors="replace")
-                for i, line in enumerate(text.split("\n")):
-                    if regex.search(line):
-                        # Show at most 100 matches, but keep counting so the
-                        # model knows how many were omitted.
-                        if len(matches) < 100:
-                            matches.append(f"{full}:{i+1}:{line}")
-                        else:
-                            extra += 1
-            except Exception:
-                pass
+            search_file(full)
 
-    walk(directory)
+    if os.path.isfile(directory):
+        search_file(directory)
+    else:
+        walk(directory)
     if not matches:
         return "No matches found."
     output = "\n".join(matches)
@@ -429,14 +456,16 @@ def _run_shell(inp: dict) -> str:
             inp["command"],
             shell=True,
             capture_output=True,
-            text=True,
             timeout=timeout_s,
         )
-        output = result.stdout or ""
+        output, _ = _decode_text(result.stdout, errors="replace")
+        error_output, _ = _decode_text(result.stderr, errors="replace")
         if result.returncode != 0:
-            stderr = f"\nStderr: {result.stderr}" if result.stderr else ""
-            stdout = f"\nStdout: {result.stdout}" if result.stdout else ""
+            stderr = f"\nStderr: {error_output}" if error_output else ""
+            stdout = f"\nStdout: {output}" if output else ""
             return f"Command failed (exit code {result.returncode}){stdout}{stderr}"
+        if error_output:
+            return f"{output}\nStderr: {error_output}" if output else f"Stderr: {error_output}"
         return output or "(no output)"
     except subprocess.TimeoutExpired:
         return f"Command timed out after {inp.get('timeout', 30000)}ms"
@@ -668,31 +697,47 @@ def _truncate_result(result: str) -> str:
 
 
 async def execute_tool(
-    name: str, inp: dict, read_file_state: dict[str, float] | None = None
+    name: str, inp: dict, read_file_state: dict[str, str] | None = None
 ) -> str:
-    # ─── read-before-edit + mtime freshness checks ───────────
     if name == "read_file":
-        result = _read_file(inp)
-        if read_file_state is not None and not result.startswith("Error"):
-            abs_path = str(Path(inp["file_path"]).resolve())
-            try:
-                read_file_state[abs_path] = os.path.getmtime(abs_path)
-            except OSError:
-                pass
+        path_key = os.path.normcase(str(Path(inp["file_path"]).resolve()))
+        try:
+            data = Path(inp["file_path"]).read_bytes()
+        except OSError as e:
+            if read_file_state is not None:
+                read_file_state.pop(path_key, None)
+            return f"Error reading file: {e}"
+        result = _read_file(inp, data)
+        if read_file_state is not None:
+            if result.startswith("Error"):
+                read_file_state.pop(path_key, None)
+            else:
+                read_file_state[path_key] = hashlib.sha256(data).hexdigest()
         # Return the full result untruncated: the agent layer persists large
         # results to disk first (persistLargeResult), then truncates as a
         # safety net. Truncating here would destroy data before persistence.
         return result
 
-    if name in ("write_file", "edit_file") and read_file_state is not None:
-        abs_path = str(Path(inp["file_path"]).resolve())
-        if os.path.exists(abs_path):
-            if abs_path not in read_file_state:
+    if name in ("write_file", "edit_file"):
+        path = Path(inp["file_path"])
+        path_key = os.path.normcase(str(path.resolve()))
+        data = None
+        if path.exists():
+            if read_file_state is not None and path_key not in read_file_state:
                 verb = "writing" if name == "write_file" else "editing"
                 return f"Error: You must read this file before {verb}. Use read_file first to see its current contents."
-            if os.path.getmtime(abs_path) != read_file_state[abs_path]:
-                verb = "writing" if name == "write_file" else "editing"
-                return f"Warning: {inp['file_path']} was modified externally since your last read. Please read_file again before {verb}."
+            try:
+                data = path.read_bytes()
+            except OSError as e:
+                if read_file_state is not None:
+                    read_file_state.pop(path_key, None)
+                return f"Error checking file before modification: {e}"
+            if read_file_state is not None and hashlib.sha256(data).hexdigest() != read_file_state[path_key]:
+                read_file_state.pop(path_key, None)
+                return f"Error: {inp['file_path']} was modified since your last read. Please read_file again before modifying it."
+        if name == "write_file":
+            return _write_file(inp, data, read_file_state)
+        return _edit_file(inp, data, read_file_state)
 
     # tool_search: activate deferred tools and return their schemas
     if name == "tool_search":
@@ -712,8 +757,6 @@ async def execute_tool(
         )
 
     handlers: dict = {
-        "write_file": _write_file,
-        "edit_file": _edit_file,
         "list_files": _list_files,
         "grep_search": _grep_search,
         "run_shell": _run_shell,
@@ -723,14 +766,6 @@ async def execute_tool(
     if not handler:
         return f"Unknown tool: {name}"
     result = handler(inp)
-
-    # Update mtime after successful write/edit
-    if name in ("write_file", "edit_file") and read_file_state is not None and not result.startswith("Error"):
-        abs_path = str(Path(inp["file_path"]).resolve())
-        try:
-            read_file_state[abs_path] = os.path.getmtime(abs_path)
-        except OSError:
-            pass
 
     return result
 
