@@ -1159,15 +1159,39 @@ class Agent:
             return
         if utilization < SNIP_THRESHOLD:
             return
-        tool_msgs = []
+
+        results = []
         for i, msg in enumerate(self._openai_messages):
-            if msg.get("role") == "tool" and isinstance(msg.get("content"), str) and msg["content"] != SNIP_PLACEHOLDER:
-                tool_msgs.append(i)
-        if len(tool_msgs) <= KEEP_RECENT_RESULTS:
+            if msg.get("role") != "tool" or not isinstance(msg.get("content"), str) or msg["content"] == SNIP_PLACEHOLDER:
+                continue
+            tool_info = self._find_openai_tool_call_by_id(msg.get("tool_call_id", ""))
+            if tool_info and tool_info["name"] in SNIPPABLE_TOOLS:
+                results.append({
+                    "i": i,
+                    "name": tool_info["name"],
+                    "file_path": tool_info.get("input", {}).get("file_path"),
+                })
+
+        if len(results) <= KEEP_RECENT_RESULTS:
             return
-        snip_count = len(tool_msgs) - KEEP_RECENT_RESULTS
-        for i in range(snip_count):
-            self._openai_messages[tool_msgs[i]]["content"] = SNIP_PLACEHOLDER
+
+        to_snip = set()
+        seen_files: dict[str, list[int]] = {}
+        for idx, r in enumerate(results):
+            if r["name"] == "read_file" and r.get("file_path"):
+                seen_files.setdefault(r["file_path"], []).append(idx)
+
+        for indices in seen_files.values():
+            if len(indices) > 1:
+                for j in indices[:-1]:
+                    to_snip.add(j)
+
+        snip_before = len(results) - KEEP_RECENT_RESULTS
+        for idx in range(snip_before):
+            to_snip.add(idx)
+
+        for idx in to_snip:
+            self._openai_messages[results[idx]["i"]]["content"] = SNIP_PLACEHOLDER
 
     # Tier 3: Microcompact
     def _microcompact_anthropic(self) -> None:
@@ -1179,7 +1203,9 @@ class Agent:
                 continue
             for bi, block in enumerate(msg["content"]):
                 if isinstance(block, dict) and block.get("type") == "tool_result" and isinstance(block.get("content"), str) and block["content"] not in (SNIP_PLACEHOLDER, "[Old result cleared]"):
-                    all_results.append((mi, bi))
+                    tool_info = self._find_tool_use_by_id(block.get("tool_use_id", ""))
+                    if tool_info and tool_info["name"] in SNIPPABLE_TOOLS:
+                        all_results.append((mi, bi))
         clear_count = len(all_results) - KEEP_RECENT_RESULTS
         for i in range(max(0, clear_count)):
             mi, bi = all_results[i]
@@ -1191,7 +1217,9 @@ class Agent:
         tool_msgs = []
         for i, msg in enumerate(self._openai_messages):
             if msg.get("role") == "tool" and isinstance(msg.get("content"), str) and msg["content"] not in (SNIP_PLACEHOLDER, "[Old result cleared]"):
-                tool_msgs.append(i)
+                tool_info = self._find_openai_tool_call_by_id(msg.get("tool_call_id", ""))
+                if tool_info and tool_info["name"] in SNIPPABLE_TOOLS:
+                    tool_msgs.append(i)
         clear_count = len(tool_msgs) - KEEP_RECENT_RESULTS
         for i in range(max(0, clear_count)):
             self._openai_messages[tool_msgs[i]]["content"] = "[Old result cleared]"
@@ -1203,6 +1231,31 @@ class Agent:
             for block in msg["content"]:
                 if isinstance(block, dict) and block.get("type") == "tool_use" and block.get("id") == tool_use_id:
                     return {"name": block["name"], "input": block.get("input", {})}
+        return None
+
+    def _find_openai_tool_call_by_id(self, tool_call_id: str) -> dict | None:
+        if not tool_call_id:
+            return None
+        for msg in self._openai_messages:
+            if msg.get("role") != "assistant":
+                continue
+            for tc in msg.get("tool_calls") or []:
+                if not isinstance(tc, dict) or tc.get("id") != tool_call_id:
+                    continue
+                fn = tc.get("function") or {}
+                name = fn.get("name")
+                if not name:
+                    return None
+                raw_args = fn.get("arguments")
+                if isinstance(raw_args, dict):
+                    inp = raw_args
+                else:
+                    try:
+                        parsed = json.loads(raw_args or "{}")
+                        inp = parsed if isinstance(parsed, dict) else {}
+                    except Exception:
+                        inp = {}
+                return {"name": name, "input": inp}
         return None
 
     # ─── Large result persistence ─────────────────────────────────
