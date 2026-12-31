@@ -261,6 +261,7 @@ class Agent:
         # Plan mode state
         self._pre_plan_mode: str | None = None
         self._plan_file_path: str | None = None
+        self._written_plan_files: list[str] = []
         self._plan_approval_fn: Callable[[str], Awaitable[dict]] | None = None
         self._context_cleared: bool = False  # Set when plan approval clears context
 
@@ -438,6 +439,7 @@ class Agent:
             self.permission_mode = self._pre_plan_mode or "default"
             self._pre_plan_mode = None
             self._plan_file_path = None
+            self._written_plan_files = []
             self._system_prompt = self._base_system_prompt
             if self.use_openai and self._openai_messages:
                 self._openai_messages[0]["content"] = self._system_prompt
@@ -447,10 +449,11 @@ class Agent:
             self._pre_plan_mode = self.permission_mode
             self.permission_mode = "plan"
             self._plan_file_path = self._generate_plan_file_path()
+            self._written_plan_files = []
             self._system_prompt = self._base_system_prompt + self._build_plan_mode_prompt()
             if self.use_openai and self._openai_messages:
                 self._openai_messages[0]["content"] = self._system_prompt
-            print_info(f"Entered plan mode. Plan file: {self._plan_file_path}")
+            print_info(f"Entered plan mode. Plan directory: {self._plan_file_path}")
             return "plan"
 
     def get_token_usage(self) -> dict:
@@ -1398,7 +1401,7 @@ class Agent:
 
     async def _execute_tool_call(self, name: str, inp: dict) -> str:
         if name in ("enter_plan_mode", "exit_plan_mode"):
-            return await self._execute_plan_mode_tool(name)
+            return await self._execute_plan_mode_tool(name, inp)
         if name == "agent":
             return await self._execute_agent_tool(inp)
         if name == "skill":
@@ -1413,7 +1416,21 @@ class Agent:
         # Route MCP tool calls to the MCP manager
         if self._mcp_manager.is_mcp_tool(name):
             return await self._mcp_manager.call_tool(name, inp)
-        return await execute_tool(name, inp, self._read_file_state)
+        result = await execute_tool(name, inp, self._read_file_state)
+        if (
+            self.permission_mode == "plan"
+            and name in EDIT_TOOLS
+            and not result.startswith("Error")
+        ):
+            file_path = inp.get("file_path") or inp.get("path")
+            if isinstance(file_path, str) and file_path:
+                resolved = str(Path(file_path).resolve())
+                written = getattr(self, "_written_plan_files", None)
+                if written is None:
+                    self._written_plan_files = [resolved]
+                elif resolved not in written:
+                    written.append(resolved)
+        return result
 
     # ─── Skill fork mode ─────────────────────────────────────
 
@@ -1458,50 +1475,92 @@ class Agent:
     # ─── Plan mode helpers ──────────────────────────────────────
 
     def _generate_plan_file_path(self) -> str:
-        d = Path.home() / ".claude" / "plans"
+        d = Path.cwd() / "doc" / "plan"
         d.mkdir(parents=True, exist_ok=True)
-        return str(d / f"plan-{self.session_id}.md")
+        return str(d)
 
     def _build_plan_mode_prompt(self) -> str:
         return f"""
 
 # Plan Mode Active
 
-Plan mode is active. You MUST NOT make any edits (except the plan file below), run non-readonly tools, or make any changes to the system.
+Plan mode is active. You MUST NOT make any edits (except markdown `.md` files under the plan directory below), run non-readonly tools, or make any changes to the system.
 
-## Plan File: {self._plan_file_path}
-Write your plan incrementally to this file using write_file or edit_file. This is the ONLY file you are allowed to edit.
+## Plan Directory: {self._plan_file_path}
+You may create and edit one or more descriptive `.md` design/plan files inside this directory using write_file or edit_file (e.g., `architecture.md`, `api-design.md`). Do NOT write non-`.md` files or files outside this directory.
 
 ## Workflow
 1. **Explore**: Read code to understand the task. Use read_file, list_files, grep_search.
 2. **Design**: Design your implementation approach. Use the agent tool with type="plan" if the task is complex.
-3. **Write Plan**: Write a structured plan to the plan file including:
+3. **Write Plan**: Write structured markdown plan file(s) inside `{self._plan_file_path}` including:
    - **Context**: Why this change is needed
    - **Steps**: Implementation steps with critical file paths
    - **Verification**: How to test the changes
-4. **Exit**: Call exit_plan_mode when your plan is ready for user review.
+4. **Present & Exit**: Write out the plan content/summary in your response text so the user can discuss it directly in the UI, then call `exit_plan_mode` (optionally passing `plan_files` and/or `plan_text` to specify what to present for approval).
 
-IMPORTANT: When your plan is complete, you MUST call exit_plan_mode. Do NOT ask the user to approve — exit_plan_mode handles that."""
+IMPORTANT: When your plan is complete, you MUST call exit_plan_mode. Do NOT ask the user to approve in plain text — exit_plan_mode handles that."""
 
-    async def _execute_plan_mode_tool(self, name: str) -> str:
+    def _collect_plan_content(self, inp: dict) -> tuple[str, list[str]]:
+        """Assemble the plan text to display on exit_plan_mode.
+        Prefers agent-specified plan_files (restricted to _plan_file_path) and
+        plan_text; falls back to files written during this plan session."""
+        from .tools import _is_allowed_plan_file
+
+        sections: list[str] = []
+        used_files: list[str] = []
+
+        inline_text = inp.get("plan_text")
+        if isinstance(inline_text, str) and inline_text.strip():
+            sections.append(inline_text.strip())
+
+        requested = inp.get("plan_files")
+        if isinstance(requested, list) and requested:
+            candidates = [p for p in requested if isinstance(p, str) and p.strip()]
+        else:
+            candidates = list(getattr(self, "_written_plan_files", []))
+
+        for raw_path in candidates:
+            if self._plan_file_path and not _is_allowed_plan_file(raw_path, self._plan_file_path):
+                continue
+            p = Path(raw_path)
+            if not p.exists() or not p.is_file():
+                continue
+            try:
+                rel = str(p.resolve().relative_to(Path.cwd().resolve()))
+            except Exception:
+                rel = str(p)
+            body = p.read_text(encoding="utf-8")
+            sections.append(f"### {rel}\n{body}")
+            used_files.append(str(p.resolve()))
+
+        if not sections:
+            return "(No plan content provided)", []
+        return "\n\n".join(sections), used_files
+
+    async def _execute_plan_mode_tool(self, name: str, inp: dict | None = None) -> str:
+        inp = inp or {}
         if name == "enter_plan_mode":
             if self.permission_mode == "plan":
                 return "Already in plan mode."
             self._pre_plan_mode = self.permission_mode
             self.permission_mode = "plan"
             self._plan_file_path = self._generate_plan_file_path()
+            self._written_plan_files = []
             self._system_prompt = self._base_system_prompt + self._build_plan_mode_prompt()
             if self.use_openai and self._openai_messages:
                 self._openai_messages[0]["content"] = self._system_prompt
-            print_info("Entered plan mode (read-only). Plan file: " + self._plan_file_path)
-            return f"Entered plan mode. You are now in read-only mode.\n\nYour plan file: {self._plan_file_path}\nWrite your plan to this file. This is the only file you can edit.\n\nWhen your plan is complete, call exit_plan_mode."
+            print_info("Entered plan mode (read-only). Plan directory: " + self._plan_file_path)
+            return (
+                f"Entered plan mode. You are now in read-only mode.\n\n"
+                f"Plan directory: {self._plan_file_path}\n"
+                f"You may write one or more `.md` plan files inside this directory.\n\n"
+                f"When your plan is complete, present it in your response and call exit_plan_mode."
+            )
 
         if name == "exit_plan_mode":
             if self.permission_mode != "plan":
                 return "Not in plan mode."
-            plan_content = "(No plan file found)"
-            if self._plan_file_path and Path(self._plan_file_path).exists():
-                plan_content = Path(self._plan_file_path).read_text()
+            plan_content, used_files = self._collect_plan_content(inp)
 
             # Interactive approval flow
             if self._plan_approval_fn:
@@ -1527,19 +1586,20 @@ IMPORTANT: When your plan is complete, you MUST call exit_plan_mode. Do NOT ask 
                 # Exit plan mode
                 self.permission_mode = target_mode
                 self._pre_plan_mode = None
-                saved_plan_path = self._plan_file_path
                 self._plan_file_path = None
+                self._written_plan_files = []
                 self._system_prompt = self._base_system_prompt
                 if self.use_openai and self._openai_messages:
                     self._openai_messages[0]["content"] = self._system_prompt
 
+                files_note = f"Plan files: {', '.join(used_files)}\n\n" if used_files else ""
                 if choice == "clear-and-execute":
                     self._clear_history_keep_system()
                     self._context_cleared = True
                     print_info(f"Plan approved. Context cleared, executing in {target_mode} mode.")
                     return (
                         f"User approved the plan. Context was cleared. Permission mode: {target_mode}\n\n"
-                        f"Plan file: {saved_plan_path}\n\n"
+                        f"{files_note}"
                         f"## Approved Plan:\n{plan_content}\n\n"
                         f"Proceed with implementation."
                     )
@@ -1547,6 +1607,7 @@ IMPORTANT: When your plan is complete, you MUST call exit_plan_mode. Do NOT ask 
                 print_info(f"Plan approved. Executing in {target_mode} mode.")
                 return (
                     f"User approved the plan. Permission mode: {target_mode}\n\n"
+                    f"{files_note}"
                     f"## Approved Plan:\n{plan_content}\n\n"
                     f"Proceed with implementation."
                 )
@@ -1555,6 +1616,7 @@ IMPORTANT: When your plan is complete, you MUST call exit_plan_mode. Do NOT ask 
             self.permission_mode = self._pre_plan_mode or "default"
             self._pre_plan_mode = None
             self._plan_file_path = None
+            self._written_plan_files = []
             self._system_prompt = self._base_system_prompt
             if self.use_openai and self._openai_messages:
                 self._openai_messages[0]["content"] = self._system_prompt

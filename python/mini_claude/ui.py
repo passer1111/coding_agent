@@ -8,6 +8,7 @@ import threading
 import time
 
 from rich.console import Console
+from rich.markup import escape
 
 from .session import format_session_time
 
@@ -172,9 +173,9 @@ def stop_spinner() -> None:
 def print_plan_for_approval(plan_content: str) -> None:
     console.print("\n  [cyan]━━━ Plan for Approval ━━━[/cyan]")
     lines = plan_content.split("\n")
-    max_lines = 60
+    max_lines = 200
     for line in lines[:max_lines]:
-        console.print(f"  [white]{line}[/white]")
+        console.print(f"  [white]{escape(line)}[/white]")
     if len(lines) > max_lines:
         console.print(f"[dim]  ... ({len(lines) - max_lines} more lines)[/dim]")
     console.print("  [cyan]━━━━━━━━━━━━━━━━━━━━━━━━[/cyan]\n")

@@ -136,14 +136,27 @@ tool_definitions: list[ToolDef] = [
     },
     {
         "name": "enter_plan_mode",
-        "description": "Enter plan mode to switch to a read-only planning phase. In plan mode, you can only read files and write to the plan file.",
+        "description": "Enter plan mode to switch to a read-only planning phase. In plan mode, you can only read files and write markdown design docs under doc/plan/.",
         "input_schema": {"type": "object", "properties": {}},
         "deferred": True,
     },
     {
         "name": "exit_plan_mode",
-        "description": "Exit plan mode after you have finished writing your plan to the plan file.",
-        "input_schema": {"type": "object", "properties": {}},
+        "description": "Exit plan mode after writing your plan document(s) under doc/plan/. Optionally specify which plan_files and/or inline plan_text to display for user approval.",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "plan_files": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional list of markdown file paths under doc/plan/ to present for approval.",
+                },
+                "plan_text": {
+                    "type": "string",
+                    "description": "Optional inline plan summary/content to display directly for approval.",
+                },
+            },
+        },
         "deferred": True,
     },
     {
@@ -618,11 +631,23 @@ def _check_permission_rules(tool_name: str, inp: dict) -> str | None:
 PLAN_ALLOWED_TOOLS = READ_TOOLS | {"enter_plan_mode", "exit_plan_mode", "tool_search"}
 
 
-def _same_path(a: str | None, b: str | None) -> bool:
-    if not a or not b:
+def _is_allowed_plan_file(file_path: str | None, plan_target: str | None) -> bool:
+    """Allow edits to either an exact legacy single .md plan file, or any .md
+    file strictly inside the active plan directory (blocking ../ traversal)."""
+    if not file_path or not plan_target:
         return False
     try:
-        return os.path.normcase(str(Path(a).resolve())) == os.path.normcase(str(Path(b).resolve()))
+        candidate = Path(file_path).resolve()
+        target = Path(plan_target).resolve()
+        if os.path.normcase(str(candidate)) == os.path.normcase(str(target)):
+            return True
+        if target.suffix.lower() == ".md":
+            return False
+        if candidate.suffix.lower() != ".md":
+            return False
+        cand_norm = Path(os.path.normcase(str(candidate)))
+        dir_norm = Path(os.path.normcase(str(target)))
+        return cand_norm.is_relative_to(dir_norm)
     except Exception:
         return False
 
@@ -653,7 +678,7 @@ def check_permission(
             return {"action": "deny", "message": "Only explore/plan sub-agents are allowed in plan mode"}
         if tool_name in EDIT_TOOLS:
             file_path = inp.get("file_path") or inp.get("path")
-            if _same_path(file_path, plan_file_path):
+            if _is_allowed_plan_file(file_path, plan_file_path):
                 return {"action": "allow"}
             return {"action": "deny", "message": f"Blocked in plan mode: {tool_name}"}
         if tool_name == "run_shell":
