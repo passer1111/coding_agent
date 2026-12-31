@@ -615,6 +615,18 @@ def _check_permission_rules(tool_name: str, inp: dict) -> str | None:
     return None
 
 
+PLAN_ALLOWED_TOOLS = READ_TOOLS | {"enter_plan_mode", "exit_plan_mode", "tool_search"}
+
+
+def _same_path(a: str | None, b: str | None) -> bool:
+    if not a or not b:
+        return False
+    try:
+        return os.path.normcase(str(Path(a).resolve())) == os.path.normcase(str(Path(b).resolve()))
+    except Exception:
+        return False
+
+
 def check_permission(
     tool_name: str,
     inp: dict,
@@ -629,16 +641,24 @@ def check_permission(
     if rule_result == "deny":
         return {"action": "deny", "message": f"Denied by permission rule for {tool_name}"}
 
-    # Plan mode's read-only contract beats allow rules and bypass: only the
-    # plan file itself is writable, and shell stays blocked (docs/10).
+    # Plan mode enforces a strict deny-by-default whitelist that beats allow
+    # rules and bypass: only read-only/control tools, explore/plan sub-agents,
+    # and edits targeting the active plan file are permitted.
     if mode == "plan":
+        if tool_name in PLAN_ALLOWED_TOOLS:
+            return {"action": "allow"}
+        if tool_name == "agent":
+            if inp.get("type") in ("explore", "plan"):
+                return {"action": "allow"}
+            return {"action": "deny", "message": "Only explore/plan sub-agents are allowed in plan mode"}
         if tool_name in EDIT_TOOLS:
             file_path = inp.get("file_path") or inp.get("path")
-            if plan_file_path and file_path == plan_file_path:
+            if _same_path(file_path, plan_file_path):
                 return {"action": "allow"}
             return {"action": "deny", "message": f"Blocked in plan mode: {tool_name}"}
         if tool_name == "run_shell":
             return {"action": "deny", "message": "Shell commands blocked in plan mode"}
+        return {"action": "deny", "message": f"Blocked in plan mode: {tool_name}"}
 
     if mode == "bypassPermissions":
         return {"action": "allow"}
