@@ -172,6 +172,23 @@ SNIP_THRESHOLD = 0.60
 SNIP_HOT_OVERRIDE = 0.75
 MICROCOMPACT_IDLE_S = 5 * 60  # 5 minutes
 KEEP_RECENT_RESULTS = 3
+COMPACT_MAX_FAILURES = 3
+
+
+def _estimate_saved_tokens(old_text: str, new_text: str) -> int:
+    """Estimate freed tokens from UTF-8 byte delta (~4 bytes/token).
+    Used locally until the next API response re-anchors usage."""
+    diff_bytes = len(old_text.encode("utf-8")) - len(new_text.encode("utf-8"))
+    return max(0, diff_bytes // 4)
+
+
+def _is_plain_anthropic_user_msg(msg: dict) -> bool:
+    if msg.get("role") != "user":
+        return False
+    content = msg.get("content")
+    if isinstance(content, list):
+        return not any(isinstance(b, dict) and b.get("type") == "tool_result" for b in content)
+    return True
 
 
 # ─── Agent ───────────────────────────────────────────────────
@@ -212,6 +229,8 @@ class Agent:
         self.total_cache_read_tokens = 0       # Prompt-cache hits (billed ~0.1x)
         self.total_cache_creation_tokens = 0   # Prompt-cache writes (billed ~1.25x)
         self.last_input_token_count = 0
+        self._freed_tokens_since_api = 0
+        self._compact_failures = 0
         self.current_turns = 0
         self.last_api_call_time = 0.0
 
@@ -516,6 +535,8 @@ class Agent:
         self.total_cache_read_tokens = 0
         self.total_cache_creation_tokens = 0
         self.last_input_token_count = 0
+        self._freed_tokens_since_api = 0
+        self._compact_failures = 0
         self._loaded_nested_claude_md.clear()
         print_info("Conversation cleared.")
 
@@ -997,10 +1018,27 @@ class Agent:
 
     # ─── Autocompact ──────────────────────────────────────────
 
+    @property
+    def _effective_input_tokens(self) -> int:
+        return max(0, self.last_input_token_count - getattr(self, "_freed_tokens_since_api", 0))
+
     async def _check_and_compact(self) -> None:
-        if self.last_input_token_count > self.effective_window * 0.85:
+        # Always run zero-cost Tier 1-3 compression first so freed tokens are
+        # reflected before deciding whether to invoke Tier 4 summarization.
+        freed = self._run_compression_pipeline()
+        if freed > 0:
+            print_info(f"Freed ~{freed} tokens via lightweight compression.")
+
+        if getattr(self, "_compact_failures", 0) >= COMPACT_MAX_FAILURES:
+            return
+        if self._effective_input_tokens > self.effective_window * 0.85:
             print_info("Context window filling up, compacting conversation...")
-            await self._compact_conversation()
+            try:
+                await self._compact_conversation()
+                self._compact_failures = 0
+            except Exception as e:
+                self._compact_failures = getattr(self, "_compact_failures", 0) + 1
+                print_info(f"Auto-compact failed ({self._compact_failures}/{COMPACT_MAX_FAILURES}): {e}")
 
     async def _compact_conversation(self) -> None:
         if self.use_openai:
@@ -1010,19 +1048,24 @@ class Agent:
         print_info("Conversation compacted.")
 
     async def _compact_anthropic(self) -> None:
-        # Invariant: caller must ensure the last message is a plain user-text
-        # message (not a tool_result). We slice it off below; if it were a
-        # tool_result, the preceding assistant's tool_use would be orphaned
-        # and the API would reject the summarize call.
-        if len(self._anthropic_messages) < 4:
+        # When called at a turn boundary, the last message is plain user text,
+        # so we slice it off and re-append it after the summary. When called
+        # mid-turn inside the tool loop (last message carries tool_result), we
+        # summarize the full history instead so no tool_use is ever orphaned.
+        if not self._anthropic_messages:
             return
-        last_user_msg = self._anthropic_messages[-1]
+        last_msg = self._anthropic_messages[-1]
+        is_turn_boundary = _is_plain_anthropic_user_msg(last_msg)
+        min_len = 4 if is_turn_boundary else 2
+        if len(self._anthropic_messages) < min_len:
+            return
+        history_to_summarize = self._anthropic_messages[:-1] if is_turn_boundary else self._anthropic_messages
         summary_resp = await self._anthropic_client.messages.create(
             model=self.model,
             max_tokens=2048,
             system="You are a conversation summarizer. Be concise but preserve important details.",
             messages=[
-                *self._anthropic_messages[:-1],
+                *history_to_summarize,
                 {"role": "user", "content": "Summarize the conversation so far in a concise paragraph, preserving key decisions, file paths, and context needed to continue the work."},
             ],
         )
@@ -1031,25 +1074,36 @@ class Agent:
             {"role": "user", "content": f"[Previous conversation summary]\n{summary_text}"},
             {"role": "assistant", "content": "Understood. I have the context from our previous conversation. How can I continue helping?"},
         ]
-        if last_user_msg.get("role") == "user":
-            self._anthropic_messages.append(last_user_msg)
+        if is_turn_boundary:
+            self._anthropic_messages.append(last_msg)
+        else:
+            self._anthropic_messages.append({
+                "role": "user",
+                "content": "Continue working on the current task using the summary above.",
+            })
         self.last_input_token_count = 0
+        self._freed_tokens_since_api = 0
         self._loaded_nested_claude_md.clear()
 
     async def _compact_openai(self) -> None:
-        # Invariant: caller must ensure the last message is a plain user-text
-        # message (not a `tool` role result). Same reasoning as
-        # _compact_anthropic — slicing off a tool result would orphan the
-        # preceding assistant's tool_calls.
-        if len(self._openai_messages) < 5:
+        # When called at a turn boundary, the last message is plain user text,
+        # so we slice it off and re-append it after the summary. When called
+        # mid-turn inside the tool loop (last message is role="tool"), we
+        # summarize [1:] in full so no tool_calls entry is ever orphaned.
+        if not self._openai_messages:
+            return
+        last_msg = self._openai_messages[-1]
+        is_turn_boundary = last_msg.get("role") == "user"
+        min_len = 5 if is_turn_boundary else 3
+        if len(self._openai_messages) < min_len:
             return
         system_msg = self._openai_messages[0]
-        last_user_msg = self._openai_messages[-1]
+        history_to_summarize = self._openai_messages[1:-1] if is_turn_boundary else self._openai_messages[1:]
         summary_resp = await self._openai_client.chat.completions.create(
             model=self.model,
             messages=[
                 {"role": "system", "content": "You are a conversation summarizer. Be concise but preserve important details."},
-                *self._openai_messages[1:-1],
+                *history_to_summarize,
                 {"role": "user", "content": "Summarize the conversation so far in a concise paragraph, preserving key decisions, file paths, and context needed to continue the work."},
             ],
         )
@@ -1059,49 +1113,69 @@ class Agent:
             {"role": "user", "content": f"[Previous conversation summary]\n{summary_text}"},
             {"role": "assistant", "content": "Understood. I have the context from our previous conversation. How can I continue helping?"},
         ]
-        if last_user_msg.get("role") == "user":
-            self._openai_messages.append(last_user_msg)
+        if is_turn_boundary:
+            self._openai_messages.append(last_msg)
+        else:
+            self._openai_messages.append({
+                "role": "user",
+                "content": "Continue working on the current task using the summary above.",
+            })
         self.last_input_token_count = 0
+        self._freed_tokens_since_api = 0
         self._loaded_nested_claude_md.clear()
 
     # ─── Multi-tier compression pipeline ──────────────────────
 
-    def _run_compression_pipeline(self) -> None:
+    def _run_compression_pipeline(self) -> int:
+        freed = 0
         if self.use_openai:
-            self._budget_tool_results_openai()
-            self._snip_stale_results_openai()
-            self._microcompact_openai()
+            freed += self._budget_tool_results_openai()
+            freed += self._snip_stale_results_openai()
+            freed += self._microcompact_openai()
         else:
-            self._budget_tool_results_anthropic()
-            self._snip_stale_results_anthropic()
-            self._microcompact_anthropic()
+            freed += self._budget_tool_results_anthropic()
+            freed += self._snip_stale_results_anthropic()
+            freed += self._microcompact_anthropic()
+        if freed > 0:
+            self._freed_tokens_since_api = getattr(self, "_freed_tokens_since_api", 0) + freed
+        return freed
 
     # Tier 1: Budget tool results
-    def _budget_tool_results_anthropic(self) -> None:
-        utilization = self.last_input_token_count / self.effective_window if self.effective_window else 0
+    def _budget_tool_results_anthropic(self) -> int:
+        utilization = self._effective_input_tokens / self.effective_window if self.effective_window else 0
         if utilization < 0.5:
-            return
+            return 0
         budget = 15000 if utilization > 0.7 else 30000
+        freed = 0
         for msg in self._anthropic_messages:
             if msg.get("role") != "user" or not isinstance(msg.get("content"), list):
                 continue
             for block in msg["content"]:
                 if isinstance(block, dict) and block.get("type") == "tool_result" and isinstance(block.get("content"), str) and len(block["content"]) > budget:
+                    old = block["content"]
                     keep = (budget - 80) // 2
-                    block["content"] = block["content"][:keep] + f"\n\n[... budgeted: {len(block['content']) - keep * 2} chars truncated ...]\n\n" + block["content"][-keep:]
+                    new = old[:keep] + f"\n\n[... budgeted: {len(old) - keep * 2} chars truncated ...]\n\n" + old[-keep:]
+                    block["content"] = new
+                    freed += _estimate_saved_tokens(old, new)
+        return freed
 
-    def _budget_tool_results_openai(self) -> None:
-        utilization = self.last_input_token_count / self.effective_window if self.effective_window else 0
+    def _budget_tool_results_openai(self) -> int:
+        utilization = self._effective_input_tokens / self.effective_window if self.effective_window else 0
         if utilization < 0.5:
-            return
+            return 0
         budget = 15000 if utilization > 0.7 else 30000
+        freed = 0
         for msg in self._openai_messages:
             if msg.get("role") == "tool" and isinstance(msg.get("content"), str) and len(msg["content"]) > budget:
+                old = msg["content"]
                 keep = (budget - 80) // 2
-                msg["content"] = msg["content"][:keep] + f"\n\n[... budgeted: {len(msg['content']) - keep * 2} chars truncated ...]\n\n" + msg["content"][-keep:]
+                new = old[:keep] + f"\n\n[... budgeted: {len(old) - keep * 2} chars truncated ...]\n\n" + old[-keep:]
+                msg["content"] = new
+                freed += _estimate_saved_tokens(old, new)
+        return freed
 
     # Tier 2: Snip stale results
-    def _snip_stale_results_anthropic(self) -> None:
+    def _snip_stale_results_anthropic(self) -> int:
         # Cache-aware gate (mirrors Claude Code's cached-microcompact split):
         # while the prompt cache is still hot, rewriting an old tool_result in
         # place would invalidate the entire cached message prefix. Claude Code
@@ -1109,12 +1183,12 @@ class Agent:
         # API, so we leave the hot prefix alone — UNTIL utilization is high
         # enough (SNIP_HOT_OVERRIDE) that risking an overflow costs more than one
         # cache rebuild. Below that we wait for the cache to go cold.
-        utilization = self.last_input_token_count / self.effective_window if self.effective_window else 0
+        utilization = self._effective_input_tokens / self.effective_window if self.effective_window else 0
         cache_hot = self.last_api_call_time > 0 and (time.time() - self.last_api_call_time) < MICROCOMPACT_IDLE_S
         if cache_hot and utilization < SNIP_HOT_OVERRIDE:
-            return
+            return 0
         if utilization < SNIP_THRESHOLD:
-            return
+            return 0
 
         results = []
         for mi, msg in enumerate(self._anthropic_messages):
@@ -1128,7 +1202,7 @@ class Agent:
                         results.append({"mi": mi, "bi": bi, "name": tool_info["name"], "file_path": tool_info.get("input", {}).get("file_path")})
 
         if len(results) <= KEEP_RECENT_RESULTS:
-            return
+            return 0
 
         to_snip = set()
         seen_files: dict[str, list[int]] = {}
@@ -1145,20 +1219,25 @@ class Agent:
         for i in range(snip_before):
             to_snip.add(i)
 
+        freed = 0
         for idx in to_snip:
             r = results[idx]
-            self._anthropic_messages[r["mi"]]["content"][r["bi"]]["content"] = SNIP_PLACEHOLDER
+            block = self._anthropic_messages[r["mi"]]["content"][r["bi"]]
+            old = block["content"]
+            block["content"] = SNIP_PLACEHOLDER
+            freed += _estimate_saved_tokens(old, SNIP_PLACEHOLDER)
+        return freed
 
-    def _snip_stale_results_openai(self) -> None:
+    def _snip_stale_results_openai(self) -> int:
         # Cache-aware gate — see _snip_stale_results_anthropic. OpenAI-compatible
         # providers cache prefixes automatically, so the same "don't rewrite a
         # hot prefix (unless utilization is high)" rule applies.
-        utilization = self.last_input_token_count / self.effective_window if self.effective_window else 0
+        utilization = self._effective_input_tokens / self.effective_window if self.effective_window else 0
         cache_hot = self.last_api_call_time > 0 and (time.time() - self.last_api_call_time) < MICROCOMPACT_IDLE_S
         if cache_hot and utilization < SNIP_HOT_OVERRIDE:
-            return
+            return 0
         if utilization < SNIP_THRESHOLD:
-            return
+            return 0
 
         results = []
         for i, msg in enumerate(self._openai_messages):
@@ -1173,7 +1252,7 @@ class Agent:
                 })
 
         if len(results) <= KEEP_RECENT_RESULTS:
-            return
+            return 0
 
         to_snip = set()
         seen_files: dict[str, list[int]] = {}
@@ -1190,13 +1269,18 @@ class Agent:
         for idx in range(snip_before):
             to_snip.add(idx)
 
+        freed = 0
         for idx in to_snip:
-            self._openai_messages[results[idx]["i"]]["content"] = SNIP_PLACEHOLDER
+            msg = self._openai_messages[results[idx]["i"]]
+            old = msg["content"]
+            msg["content"] = SNIP_PLACEHOLDER
+            freed += _estimate_saved_tokens(old, SNIP_PLACEHOLDER)
+        return freed
 
     # Tier 3: Microcompact
-    def _microcompact_anthropic(self) -> None:
+    def _microcompact_anthropic(self) -> int:
         if not self.last_api_call_time or (time.time() - self.last_api_call_time) < MICROCOMPACT_IDLE_S:
-            return
+            return 0
         all_results = []
         for mi, msg in enumerate(self._anthropic_messages):
             if msg.get("role") != "user" or not isinstance(msg.get("content"), list):
@@ -1206,23 +1290,33 @@ class Agent:
                     tool_info = self._find_tool_use_by_id(block.get("tool_use_id", ""))
                     if tool_info and tool_info["name"] in SNIPPABLE_TOOLS:
                         all_results.append((mi, bi))
+        freed = 0
         clear_count = len(all_results) - KEEP_RECENT_RESULTS
         for i in range(max(0, clear_count)):
             mi, bi = all_results[i]
-            self._anthropic_messages[mi]["content"][bi]["content"] = "[Old result cleared]"
+            block = self._anthropic_messages[mi]["content"][bi]
+            old = block["content"]
+            block["content"] = "[Old result cleared]"
+            freed += _estimate_saved_tokens(old, "[Old result cleared]")
+        return freed
 
-    def _microcompact_openai(self) -> None:
+    def _microcompact_openai(self) -> int:
         if not self.last_api_call_time or (time.time() - self.last_api_call_time) < MICROCOMPACT_IDLE_S:
-            return
+            return 0
         tool_msgs = []
         for i, msg in enumerate(self._openai_messages):
             if msg.get("role") == "tool" and isinstance(msg.get("content"), str) and msg["content"] not in (SNIP_PLACEHOLDER, "[Old result cleared]"):
                 tool_info = self._find_openai_tool_call_by_id(msg.get("tool_call_id", ""))
                 if tool_info and tool_info["name"] in SNIPPABLE_TOOLS:
                     tool_msgs.append(i)
+        freed = 0
         clear_count = len(tool_msgs) - KEEP_RECENT_RESULTS
         for i in range(max(0, clear_count)):
-            self._openai_messages[tool_msgs[i]]["content"] = "[Old result cleared]"
+            msg = self._openai_messages[tool_msgs[i]]
+            old = msg["content"]
+            msg["content"] = "[Old result cleared]"
+            freed += _estimate_saved_tokens(old, "[Old result cleared]")
+        return freed
 
     def _find_tool_use_by_id(self, tool_use_id: str) -> dict | None:
         for msg in self._anthropic_messages:
@@ -1477,6 +1571,8 @@ IMPORTANT: When your plan is complete, you MUST call exit_plan_mode. Do NOT ask 
         if self.use_openai:
             self._openai_messages.append({"role": "system", "content": self._system_prompt})
         self.last_input_token_count = 0
+        self._freed_tokens_since_api = 0
+        self._compact_failures = 0
         self._loaded_nested_claude_md.clear()
 
     async def _execute_agent_tool(self, inp: dict) -> str:
@@ -1584,10 +1680,6 @@ IMPORTANT: When your plan is complete, you MUST call exit_plan_mode. Do NOT ask 
 
     async def _chat_anthropic(self, user_message: str) -> None:
         self._push_anthropic_user_message(user_message)
-        # Auto-compact at turn boundary only — the last message is now plain
-        # user text, so the slice in _compact_anthropic won't sever a
-        # tool_use ↔ tool_result pair from the previous turn's tool execution.
-        await self._check_and_compact()
 
         # Memory prefetch: drain carry-over, then start fresh (issue #7)
         self._start_memory_prefetch_for_turn(user_message, self._anthropic_messages)
@@ -1596,7 +1688,9 @@ IMPORTANT: When your plan is complete, you MUST call exit_plan_mode. Do NOT ask 
             if self._aborted:
                 break
 
-            self._run_compression_pipeline()
+            # Run Tier 1-3 first, then re-check threshold for Tier 4 (safe both
+            # at turn boundaries and mid-turn inside long tool loops).
+            await self._check_and_compact()
 
             # Consume memory prefetch if settled (non-blocking poll, zero-wait)
             self._consume_memory_prefetch_if_ready(self._anthropic_messages)
@@ -1643,6 +1737,7 @@ IMPORTANT: When your plan is complete, you MUST call exit_plan_mode. Do NOT ask 
             self.last_input_token_count = (
                 response.usage.input_tokens + cache_read + cache_creation + response.usage.output_tokens
             )
+            self._freed_tokens_since_api = 0
 
             tool_uses = [b for b in response.content if b.type == "tool_use"]
 
@@ -1821,10 +1916,6 @@ IMPORTANT: When your plan is complete, you MUST call exit_plan_mode. Do NOT ask 
 
     async def _chat_openai(self, user_message: str) -> None:
         self._push_openai_user_message(user_message)
-        # Auto-compact at turn boundary only — see _chat_anthropic for rationale.
-        # The last message is now plain user text, so the slice in
-        # _compact_openai won't orphan a tool_calls / tool message pair.
-        await self._check_and_compact()
 
         # Memory prefetch: drain carry-over, then start fresh (issue #7)
         self._start_memory_prefetch_for_turn(user_message, self._openai_messages)
@@ -1833,7 +1924,9 @@ IMPORTANT: When your plan is complete, you MUST call exit_plan_mode. Do NOT ask 
             if self._aborted:
                 break
 
-            self._run_compression_pipeline()
+            # Run Tier 1-3 first, then re-check threshold for Tier 4 (safe both
+            # at turn boundaries and mid-turn inside long tool loops).
+            await self._check_and_compact()
 
             # Consume memory prefetch if settled (non-blocking poll, zero-wait)
             self._consume_memory_prefetch_if_ready(self._openai_messages)
@@ -1865,6 +1958,7 @@ IMPORTANT: When your plan is complete, you MUST call exit_plan_mode. Do NOT ask 
                 # Estimate next-turn context size: this prompt + the output we
                 # just generated (which becomes part of the next request).
                 self.last_input_token_count = prompt + completion
+                self._freed_tokens_since_api = 0
 
             choice = response.get("choices", [{}])[0] if response.get("choices") else {}
             message = choice.get("message", {})
